@@ -404,7 +404,7 @@
     let consecutiveCounts = {}; let consecutiveRestCounts = {}; let totalGames = {};
     let totalWins = {}; let matchHistory = [];
     let historyDoubles = new Set(); let historySingles = new Set(); let roundCount = 0;
-    let lastTeammateRound = {}; // 🆕 記錄每對搭檔最後一次同隊是在第幾輪，用於「3 局內不重複同隊」冷卻判斷
+    let lastTeammateRound = {}; 
     
     let historyCourtGroups = new Set(); 
     let pairTogetherCount = {}; 
@@ -589,14 +589,12 @@
     function shuffle(array) { for (let i = array.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [array[i], array[j]] = [array[j], array[i]]; } return array; }
     function getPairKey(p1, p2) { return [p1, p2].sort().join('|'); }
 
-    // 🆕 判斷兩人在 3 輪內是否已經同隊過（roundCount - 上次同隊輪次 <= 3）
     function isRecentTeammate(p1, p2) {
         let lastRound = lastTeammateRound[getPairKey(p1, p2)];
         if (!lastRound) return false;
         return (roundCount - lastRound) <= 3;
     }
 
-    // 🆕 計算同隊冷卻違規懲罰（當人數太少不得不重複時，優先挑距離最久前同隊的組合）
     function calcTeammateRecencyPenalty(groups, mode) {
         if (mode !== "2") return 0;
         let penalty = 0;
@@ -606,7 +604,6 @@
                 if (lastRound) {
                     let gap = roundCount - lastRound;
                     if (gap <= 3) {
-                        // 剛上一局才同隊(gap=1)給超高懲罰，間隔 2、3 局依序遞減
                         penalty += (4 - gap) * 1000;
                     }
                 }
@@ -621,7 +618,7 @@
             for (let i = 0; i < g.length; i++) {
                 for (let j = i + 1; j < g.length; j++) {
                     let count = pairTogetherCount[getPairKey(g[i], g[j])] || 0;
-                    penalty += count * count; 
+                    penalty += count * count * 10; 
                 }
             }
         });
@@ -687,8 +684,8 @@
                 let k2 = getPairKey(g[2],g[3]);
                 historyDoubles.add(k1); 
                 historyDoubles.add(k2); 
-                lastTeammateRound[k1] = roundCount; // 🆕 記錄本輪同隊搭檔
-                lastTeammateRound[k2] = roundCount; // 🆕 記錄本輪同隊搭檔
+                lastTeammateRound[k1] = roundCount; 
+                lastTeammateRound[k2] = roundCount; 
                 historyCourtGroups.add([...g].sort().join('|')); 
             } 
         }); 
@@ -719,25 +716,25 @@
             };
         };
 
-        // 1. 動態抓出連續上場 >= 2 場的人，連打最久者優先鎖進休息區
-        let candidatesForBye = [...players]
-            .filter(p => getStats(p).consecPlay >= 2)
-            .sort((a, b) => {
-                let sa = getStats(a), sb = getStats(b);
-                if (sb.consecPlay !== sa.consecPlay) return sb.consecPlay - sa.consecPlay; 
-                return sb.games - sa.games; 
-            });
-        let lockedByes = candidatesForBye.slice(0, numByes);
+        // 🆕 防同步鎖死上限：當人數剛好是上場人數的倍數（如 8 人 1 場 4 上 4 休），如果把連休 2 場的 4 個人全鎖定上場，會導致永遠同一批 4 人輪流。
+        // 因此強制保留至少一半名額給自由混編，打破 4 人 4 人小圈圈！
+        let isExactMultiple = (players.length > numActive && players.length % numActive === 0);
+        let maxLockBye = isExactMultiple ? Math.max(1, Math.floor(numByes / 2)) : numByes;
+        let maxLockActive = isExactMultiple ? Math.max(1, Math.floor(numActive / 2)) : numActive;
 
-        // 2. 動態抓出連續休息 >= 2 場的人，連休最久者優先鎖進上場區
-        let candidatesForActive = [...players]
-            .filter(p => !lockedByes.includes(p) && getStats(p).consecRest >= 2)
-            .sort((a, b) => {
-                let sa = getStats(a), sb = getStats(b);
-                if (sb.consecRest !== sa.consecRest) return sb.consecRest - sa.consecRest; 
-                return sa.games - sb.games; 
-            });
-        let lockedActive = candidatesForActive.slice(0, numActive);
+        // 1. 動態抓出連續上場 >= 2 場的人（超過 3 場必鎖，2 場則受限於防同步上限）
+        let mustBye = [...players].filter(p => getStats(p).consecPlay >= 3);
+        let softBye = [...players]
+            .filter(p => getStats(p).consecPlay === 2)
+            .sort((a, b) => (getStats(b).games - getStats(a).games) + (Math.random() - 0.5));
+        let lockedByes = [...mustBye, ...softBye].slice(0, Math.max(mustBye.length, maxLockBye)).slice(0, numByes);
+
+        // 2. 動態抓出連續休息 >= 2 場的人（超過 3 場必鎖，2 場則受限於防同步上限）
+        let mustActive = [...players].filter(p => !lockedByes.includes(p) && getStats(p).consecRest >= 3);
+        let softActive = [...players]
+            .filter(p => !lockedByes.includes(p) && getStats(p).consecRest === 2)
+            .sort((a, b) => (getStats(a).games - getStats(b).games) + (Math.random() - 0.5));
+        let lockedActive = [...mustActive, ...softActive].slice(0, Math.max(mustActive.length, maxLockActive)).slice(0, numActive);
 
         // 3. 剩餘自由球員池
         let freePool = players.filter(p => !lockedByes.includes(p) && !lockedActive.includes(p));
@@ -746,12 +743,28 @@
 
         const getFatigueScore = (p) => {
             let s = getStats(p);
-            return (s.consecPlay * 10) + (s.games * 3) - (s.consecRest * 8);
+            // 降低單純連休/連打 1 場的權重差距，讓同場交叉（打破小圈圈）能順利交換人選
+            return (s.consecPlay * 6) + (s.games * 4) - (s.consecRest * 5);
         };
 
-        // 第一階段：死守「3 輪內不重複同隊」+「未當過隊友」+「打破小圈圈」
-        for (let i = 0; i < 400; i++) {
-            let noise = (i < 150) ? 2.0 : (i < 300 ? 4.5 : 7.0);
+        // 計算整輪總代價（同場熟人懲罰 + 場次不均懲罰）
+        const evalCandidateCost = (groups, byes) => {
+            let overlap = calcOverlapPenalty(groups);
+            let gameSpread = 0;
+            byes.forEach(p => {
+                let s = getStats(p);
+                if (s.consecRest >= 2) gameSpread += 15; // 盡量不讓人連休 3 場，但允許為打破小圈圈微調
+            });
+            groups.flat().forEach(p => {
+                let s = getStats(p);
+                if (s.consecPlay >= 2) gameSpread += 15; // 盡量不讓人連打 3 場
+            });
+            return overlap + gameSpread;
+        };
+
+        // 第一階段：死守「3 輪內不重複同隊」+「未當過隊友」+「最大化跨組交叉」
+        for (let i = 0; i < 450; i++) {
+            let noise = (i < 150) ? 4.0 : (i < 300 ? 8.0 : 14.0);
             let shuffledFree = [...freePool].sort((a, b) => {
                 return (getFatigueScore(b) - getFatigueScore(a)) + (Math.random() * noise * 2 - noise);
             });
@@ -761,19 +774,19 @@
 
             let groups = tryToPair(cActive, algoMode, perGroup);
             if (groups) {
-                let overlapScore = calcOverlapPenalty(groups);
-                if (overlapScore < bestScore) {
-                    bestScore = overlapScore;
+                let totalCost = evalCandidateCost(groups, cByes);
+                if (totalCost < bestScore) {
+                    bestScore = totalCost;
                     bestResult = { groups, byes: cByes };
                     if (bestScore === 0) break; 
                 }
             }
         }
 
-        // 第二階段：放寬「同場四人組」，但依然死守「3 輪內不重複同隊」
+        // 第二階段：放寬「同場四人組」，但依然死守「3 輪內不重複同隊」並挑選最交叉組合
         if (!bestResult && algoMode === "2") {
-            for (let i = 0; i < 200; i++) {
-                let noise = (i < 100) ? 2.5 : 5.5;
+            for (let i = 0; i < 250; i++) {
+                let noise = (i < 120) ? 5.0 : 12.0;
                 let shuffledFree = [...freePool].sort((a, b) => {
                     return (getFatigueScore(b) - getFatigueScore(a)) + (Math.random() * noise * 2 - noise);
                 });
@@ -792,9 +805,9 @@
                         gs.push(g);
                     }
                     if (ok) {
-                        let overlapScore = calcOverlapPenalty(gs);
-                        if (overlapScore < bestScore) {
-                            bestScore = overlapScore;
+                        let totalCost = evalCandidateCost(gs, cByes);
+                        if (totalCost < bestScore) {
+                            bestScore = totalCost;
                             bestResult = { groups: gs, byes: cByes };
                         }
                     }
@@ -803,30 +816,32 @@
             }
         }
 
-        // 第三階段（保底 - 人數太少時啟動）：無法避免重複同隊時，優先挑「間隔最久未同隊 + 同場熟人最少」的組合
+        // 第三階段（保底 - 人數太少時啟動）：無法避免重複同隊時，優先挑「間隔最久未同隊 + 同場熟人最少」
         if (!bestResult) {
-            let fairFree = [...freePool].sort((a, b) => {
-                return (getFatigueScore(b) - getFatigueScore(a)) + (Math.random() * 1.5 - 0.75);
-            });
-            let cByes = [...lockedByes, ...fairFree.slice(0, neededByes)];
-            let cActive = [...lockedActive, ...fairFree.slice(neededByes)];
-
             let bestForcedGroups = null;
+            let bestForcedByes = null;
             let minForcedPenalty = Infinity;
-            for (let retry = 0; retry < 150; retry++) {
+
+            for (let retry = 0; retry < 200; retry++) {
+                let fairFree = [...freePool].sort((a, b) => {
+                    return (getFatigueScore(b) - getFatigueScore(a)) + (Math.random() * 8 - 4);
+                });
+                let cByes = [...lockedByes, ...fairFree.slice(0, neededByes)];
+                let cActive = [...lockedActive, ...fairFree.slice(neededByes)];
                 shuffle(cActive);
+
                 let forcedGroups = [];
                 for (let i = 0; i < cActive.length; i += perGroup) {
                     forcedGroups.push(cActive.slice(i, i + perGroup));
                 }
-                // 優先避免近期同隊，其次避免同場重疊
-                let p = calcTeammateRecencyPenalty(forcedGroups, algoMode) + calcOverlapPenalty(forcedGroups);
+                let p = calcTeammateRecencyPenalty(forcedGroups, algoMode) + evalCandidateCost(forcedGroups, cByes);
                 if (p < minForcedPenalty) {
                     minForcedPenalty = p;
                     bestForcedGroups = forcedGroups;
+                    bestForcedByes = cByes;
                 }
             }
-            bestResult = { groups: bestForcedGroups, byes: cByes };
+            bestResult = { groups: bestForcedGroups, byes: bestForcedByes };
         }
 
         displayResults(bestResult.groups, bestResult.byes, algoMode);
