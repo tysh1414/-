@@ -314,7 +314,7 @@
         </div>
         <div style="margin-top:10px;">
             <button style="background:none; border:none; color:#f1c40f; font-size:1.1em; cursor:pointer; margin-bottom:15px; font-weight:bold;" onclick="undoWinningPoint()">🔙 哎呀按錯了 (退回一分)</button><br>
-            <button style="background:none; border:none; color:#bdc3c7; cursor:pointer;" onclick="closeScoreboard()">不儲存直接關閉</button>
+            <button style="background:none; border:none; color:#bdc3c7; cursor:pointer;" onclick="discardAndCloseScoreboard()">不儲存直接關閉 (清空暫存)</button>
         </div>
     </div>
 
@@ -406,8 +406,9 @@
     let historyDoubles = new Set(); let historySingles = new Set(); let roundCount = 0;
     
     let historyCourtGroups = new Set(); 
-    let matchState = { scoreA: 0, scoreB: 0, serverTeam: 'A', teamA: ['', ''], teamB: ['', ''], isGameOver: false, court: 0, mode: '2' };
+    let matchState = { scoreA: 0, scoreB: 0, serverTeam: 'A', teamA: ['', ''], teamB: ['', ''], isGameOver: false, court: 0, mode: '2', matchKey: '' };
     let pointHistory = []; 
+    let pausedMatches = {}; 
     let currentHistoryTab = 'all'; 
     let systemMode = '2'; 
     let fixedTeamsList = []; 
@@ -489,6 +490,7 @@
         }
         
         consecutiveCounts = {}; consecutiveRestCounts = {}; totalGames = {}; totalWins = {}; matchHistory = [];
+        pausedMatches = {};
         uniquePlayers.forEach(p => { consecutiveCounts[p] = 0; consecutiveRestCounts[p] = 0; totalGames[p] = 0; totalWins[p] = 0; });
         historyDoubles.clear(); historySingles.clear(); roundCount = 0;
         historyCourtGroups.clear(); 
@@ -521,7 +523,8 @@
         tB.forEach(p => { totalGames[p] = (totalGames[p]||0) + 1; });
         updateStatsTable();
         
-        let dataStr = JSON.stringify({ tA, tB, court: c, mode: sMode }); 
+        let mKey = 'man_' + Date.now() + '_' + c;
+        let dataStr = JSON.stringify({ tA, tB, court: c, mode: sMode, matchKey: mKey }); 
         let safeData = encodeURIComponent(dataStr);
         
         let html = `<div class="match-card" style="border-left-color: #8e44ad;">
@@ -529,7 +532,7 @@
             <div style="flex:1; padding:0 10px;">
                 <span style="color:#e74c3c; font-weight:bold;">${tA.join(' & ')}</span> <span class="vs-badge">VS</span> <span style="color:#3498db; font-weight:bold;">${tB.join(' & ')}</span>
             </div>
-            <div><button class="btn-score" onclick="openScoreboard('${safeData}')">📝 記分</button></div>
+            <div><button class="btn-score" id="btn-score-${mKey}" onclick="openScoreboard('${safeData}')">📝 記分</button></div>
         </div>`;
         
         let container = document.getElementById('result-container');
@@ -566,6 +569,7 @@
     function fullResetKeepNames() {
         if(!confirm("確定要結束今日比賽並全部重置嗎？\n(所有戰績與紀錄將被清空，但保留名單)")) return;
         consecutiveCounts = {}; consecutiveRestCounts = {}; totalGames = {}; totalWins = {}; matchHistory = [];
+        pausedMatches = {};
         historyDoubles.clear(); historySingles.clear(); roundCount = 0;
         historyCourtGroups.clear(); 
         
@@ -633,6 +637,8 @@
         const maxMatches = Math.floor(players.length / perGroup);
         const actualMatches = Math.min(maxMatches, numCourts);
         if (actualMatches === 0) { alert("人數不足"); return; }
+        
+        pausedMatches = {}; 
         roundCount++;
         const numActive = actualMatches * perGroup; 
         const numByes = players.length - numActive;
@@ -647,27 +653,41 @@
             };
         };
 
-        // 1. 找出「硬性必休」與「硬性必上」名單，杜絕連打 3 場或連休 3 場
-        let sortedByFatigue = [...players].sort((a, b) => {
-            let sa = getStats(a), sb = getStats(b);
-            if (sa.consecRest !== sb.consecRest) return sa.consecRest - sb.consecRest;
-            if (sa.consecPlay !== sb.consecPlay) return sb.consecPlay - sa.consecPlay;
-            return sb.games - sa.games;
-        });
+        // 1. 適用於任何人數：動態抓出所有連續上場 >= 2 場的人，連打最久者優先鎖進休息區
+        let candidatesForBye = [...players]
+            .filter(p => getStats(p).consecPlay >= 2)
+            .sort((a, b) => {
+                let sa = getStats(a), sb = getStats(b);
+                if (sb.consecPlay !== sa.consecPlay) return sb.consecPlay - sa.consecPlay; 
+                return sb.games - sa.games; 
+            });
+        let lockedByes = candidatesForBye.slice(0, numByes);
 
-        let lockedByes = sortedByFatigue.filter(p => getStats(p).consecPlay >= 2).slice(0, numByes);
-        let lockedActive = sortedByFatigue.filter(p => !lockedByes.includes(p) && getStats(p).consecRest >= 2).slice(0, numActive);
+        // 2. 適用於任何人數：動態抓出所有連續休息 >= 2 場的人，連休最久者優先鎖進上場區
+        let candidatesForActive = [...players]
+            .filter(p => !lockedByes.includes(p) && getStats(p).consecRest >= 2)
+            .sort((a, b) => {
+                let sa = getStats(a), sb = getStats(b);
+                if (sb.consecRest !== sa.consecRest) return sb.consecRest - sa.consecRest; 
+                return sa.games - sb.games; 
+            });
+        let lockedActive = candidatesForActive.slice(0, numActive);
 
+        // 3. 剩餘自由球員池，依綜合疲勞分數動態平衡上場與休息
         let freePool = players.filter(p => !lockedByes.includes(p) && !lockedActive.includes(p));
         let neededByes = numByes - lockedByes.length;
         let neededActive = numActive - lockedActive.length;
 
-        // 2. 第一階段：在遵守「場次平均」的前提下，優先尋找「未當過隊友 + 未同場四人組」
+        const getFatigueScore = (p) => {
+            let s = getStats(p);
+            return (s.consecPlay * 10) + (s.games * 3) - (s.consecRest * 8);
+        };
+
+        // 第一階段：優先配對「未當過隊友 + 未同場四人組」
         for (let i = 0; i < 600; i++) {
-            let noise = (i < 150) ? 0.5 : (i < 350 ? 1.5 : 3.0);
+            let noise = (i < 200) ? 1.5 : (i < 400 ? 3.5 : 6.0);
             let shuffledFree = [...freePool].sort((a, b) => {
-                let diff = getStats(b).games - getStats(a).games;
-                return diff + (Math.random() * noise * 2 - noise);
+                return (getFatigueScore(b) - getFatigueScore(a)) + (Math.random() * noise * 2 - noise);
             });
 
             let cByes = [...lockedByes, ...shuffledFree.slice(0, neededByes)];
@@ -680,13 +700,12 @@
             }
         }
 
-        // 3. 第二階段：放寬「同場四人組」，但死守「未當過隊友」與「場次平均」
+        // 第二階段：放寬「同場四人組」，但死守「未當過隊友」
         if (!bestResult && algoMode === "2") {
             for (let i = 0; i < 300; i++) {
-                let noise = (i < 150) ? 0.5 : 2.0;
+                let noise = (i < 150) ? 2.0 : 5.0;
                 let shuffledFree = [...freePool].sort((a, b) => {
-                    let diff = getStats(b).games - getStats(a).games;
-                    return diff + (Math.random() * noise * 2 - noise);
+                    return (getFatigueScore(b) - getFatigueScore(a)) + (Math.random() * noise * 2 - noise);
                 });
 
                 let cByes = [...lockedByes, ...shuffledFree.slice(0, neededByes)];
@@ -708,11 +727,10 @@
             }
         }
 
-        // 4. 第三階段（最終保底）：所有隊友組合都輪完後，嚴格按「總場次最少」排上場
+        // 第三階段（保底）：嚴格按疲勞分數與場次公平輪替
         if (!bestResult) {
             let fairFree = [...freePool].sort((a, b) => {
-                let diff = getStats(b).games - getStats(a).games;
-                return diff + (Math.random() * 0.4 - 0.2);
+                return (getFatigueScore(b) - getFatigueScore(a)) + (Math.random() * 0.4 - 0.2);
             });
             let cByes = [...lockedByes, ...fairFree.slice(0, neededByes)];
             let cActive = [...lockedActive, ...fairFree.slice(neededByes)];
@@ -742,15 +760,16 @@
             }
             
             let finalScoreMode = (systemMode === 'fixed') ? "2" : algoMode;
+            let mKey = `r${roundCount}_c${i+1}`;
             
-            let dataStr = JSON.stringify({ tA, tB, court: i+1, mode: finalScoreMode }); 
+            let dataStr = JSON.stringify({ tA, tB, court: i+1, mode: finalScoreMode, matchKey: mKey }); 
             let safeData = encodeURIComponent(dataStr);
             html += `<div class="match-card">
                 <div style="text-align:center;"><span class="court-badge">場地 ${i+1}</span></div>
                 <div style="flex:1; padding:0 10px;">
                     <span style="color:#e74c3c; font-weight:bold;">${tA.filter(p=>p!=="").join(' & ')}</span> <span class="vs-badge">VS</span> <span style="color:#3498db; font-weight:bold;">${tB.filter(p=>p!=="").join(' & ')}</span>
                 </div>
-                <div><button class="btn-score" onclick="openScoreboard('${safeData}')">📝 記分</button></div>
+                <div><button class="btn-score" id="btn-score-${mKey}" onclick="openScoreboard('${safeData}')">📝 記分</button></div>
             </div>`;
         });
         
@@ -918,25 +937,81 @@
 
     function openScoreboard(dataEnc) {
         let data = JSON.parse(decodeURIComponent(dataEnc));
-        matchState.mode = data.mode || "2"; 
-        matchState.scoreA = 0; matchState.scoreB = 0; matchState.serverTeam = 'A'; matchState.isGameOver = false; matchState.court = data.court;
-        if (data.tA.length === 1) data.tA.push(""); if (data.tB.length === 1) data.tB.push("");
-        matchState.teamA = [...data.tA]; matchState.teamB = [...data.tB];
-        pointHistory = []; 
-        document.getElementById('score-modal').classList.remove('court-swapped');
-        document.getElementById('winner-overlay').style.display = 'none'; document.getElementById('score-modal').style.display = 'flex';
+        let mKey = data.matchKey || `c_${data.court}`;
         
-        let targetScoreInput = document.getElementById('target-score');
-        if (!targetScoreInput.value) targetScoreInput.value = "15"; 
+        if (pausedMatches[mKey]) {
+            let saved = pausedMatches[mKey];
+            matchState = JSON.parse(JSON.stringify(saved.matchState));
+            pointHistory = JSON.parse(JSON.stringify(saved.pointHistory));
+            document.getElementById('target-score').value = saved.targetScore;
+            if (saved.isSwapped) {
+                document.getElementById('score-modal').classList.add('court-swapped');
+            } else {
+                document.getElementById('score-modal').classList.remove('court-swapped');
+            }
+        } else {
+            matchState.mode = data.mode || "2"; 
+            matchState.scoreA = 0; matchState.scoreB = 0; matchState.serverTeam = 'A'; matchState.isGameOver = false; matchState.court = data.court;
+            matchState.matchKey = mKey;
+            if (data.tA.length === 1) data.tA.push(""); if (data.tB.length === 1) data.tB.push("");
+            matchState.teamA = [...data.tA]; matchState.teamB = [...data.tB];
+            pointHistory = []; 
+            document.getElementById('score-modal').classList.remove('court-swapped');
+            let targetScoreInput = document.getElementById('target-score');
+            if (!targetScoreInput.value) targetScoreInput.value = "15"; 
+        }
         
+        document.getElementById('winner-overlay').style.display = 'none'; 
+        document.getElementById('score-modal').style.display = 'flex';
         updateCourtVisuals();
     }
     
-    function closeScoreboard() { document.getElementById('score-modal').style.display = 'none'; }
+    function closeScoreboard() { 
+        if (matchState.matchKey && !matchState.isGameOver) {
+            pausedMatches[matchState.matchKey] = {
+                matchState: JSON.parse(JSON.stringify(matchState)),
+                pointHistory: JSON.parse(JSON.stringify(pointHistory)),
+                targetScore: document.getElementById('target-score').value,
+                isSwapped: document.getElementById('score-modal').classList.contains('court-swapped')
+            };
+            
+            let btn = document.getElementById(`btn-score-${matchState.matchKey}`);
+            if (btn) {
+                if (matchState.scoreA > 0 || matchState.scoreB > 0) {
+                    btn.innerText = `🔄 ${matchState.scoreA}:${matchState.scoreB}`;
+                    btn.style.backgroundColor = "#e67e22"; 
+                } else {
+                    btn.innerText = "📝 記分";
+                    btn.style.backgroundColor = "#8e44ad";
+                }
+            }
+        }
+        document.getElementById('score-modal').style.display = 'none'; 
+    }
+
+    function discardAndCloseScoreboard() {
+        if (matchState.matchKey) {
+            delete pausedMatches[matchState.matchKey];
+            let btn = document.getElementById(`btn-score-${matchState.matchKey}`);
+            if (btn) {
+                btn.innerText = "📝 記分";
+                btn.style.backgroundColor = "#8e44ad";
+            }
+        }
+        document.getElementById('score-modal').style.display = 'none';
+    }
     
     function resetScore() { 
         matchState.scoreA=0; matchState.scoreB=0; matchState.isGameOver = false; 
         pointHistory = []; 
+        if (matchState.matchKey) {
+            delete pausedMatches[matchState.matchKey];
+            let btn = document.getElementById(`btn-score-${matchState.matchKey}`);
+            if (btn) {
+                btn.innerText = "📝 記分";
+                btn.style.backgroundColor = "#8e44ad";
+            }
+        }
         document.getElementById('score-modal').classList.remove('court-swapped');
         document.getElementById('winner-overlay').style.display = 'none'; updateCourtVisuals(); 
     }
@@ -1124,9 +1199,19 @@
             teamA: [...matchState.teamA], teamB: [...matchState.teamB], court: matchState.court,
             mode: matchState.mode 
         });
+
+        if (matchState.matchKey) {
+            delete pausedMatches[matchState.matchKey];
+            let btn = document.getElementById(`btn-score-${matchState.matchKey}`);
+            if (btn) {
+                btn.innerText = "✅ 已結算";
+                btn.style.backgroundColor = "#27ae60";
+            }
+        }
         
         renderHistory(currentHistoryTab); 
-        updateStatsTable(); closeScoreboard();
+        updateStatsTable(); 
+        document.getElementById('score-modal').style.display = 'none';
     }
 </script>
 </body>
