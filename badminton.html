@@ -404,8 +404,10 @@
     let consecutiveCounts = {}; let consecutiveRestCounts = {}; let totalGames = {};
     let totalWins = {}; let matchHistory = [];
     let historyDoubles = new Set(); let historySingles = new Set(); let roundCount = 0;
+    let lastTeammateRound = {}; // 🆕 記錄每對搭檔最後一次同隊是在第幾輪，用於「3 局內不重複同隊」冷卻判斷
     
     let historyCourtGroups = new Set(); 
+    let pairTogetherCount = {}; 
     let matchState = { scoreA: 0, scoreB: 0, serverTeam: 'A', teamA: ['', ''], teamB: ['', ''], isGameOver: false, court: 0, mode: '2', matchKey: '' };
     let pointHistory = []; 
     let pausedMatches = {}; 
@@ -490,7 +492,7 @@
         }
         
         consecutiveCounts = {}; consecutiveRestCounts = {}; totalGames = {}; totalWins = {}; matchHistory = [];
-        pausedMatches = {};
+        pausedMatches = {}; pairTogetherCount = {}; lastTeammateRound = {};
         uniquePlayers.forEach(p => { consecutiveCounts[p] = 0; consecutiveRestCounts[p] = 0; totalGames[p] = 0; totalWins[p] = 0; });
         historyDoubles.clear(); historySingles.clear(); roundCount = 0;
         historyCourtGroups.clear(); 
@@ -561,6 +563,8 @@
         if(confirm("清除搭檔紀錄？")) { 
             historyDoubles.clear(); historySingles.clear(); 
             historyCourtGroups.clear(); 
+            pairTogetherCount = {};
+            lastTeammateRound = {};
             addHistorySeparator('重置搭檔記憶'); 
             alert("已重置"); 
         } 
@@ -569,7 +573,7 @@
     function fullResetKeepNames() {
         if(!confirm("確定要結束今日比賽並全部重置嗎？\n(所有戰績與紀錄將被清空，但保留名單)")) return;
         consecutiveCounts = {}; consecutiveRestCounts = {}; totalGames = {}; totalWins = {}; matchHistory = [];
-        pausedMatches = {};
+        pausedMatches = {}; pairTogetherCount = {}; lastTeammateRound = {};
         historyDoubles.clear(); historySingles.clear(); roundCount = 0;
         historyCourtGroups.clear(); 
         
@@ -584,9 +588,51 @@
 
     function shuffle(array) { for (let i = array.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [array[i], array[j]] = [array[j], array[i]]; } return array; }
     function getPairKey(p1, p2) { return [p1, p2].sort().join('|'); }
+
+    // 🆕 判斷兩人在 3 輪內是否已經同隊過（roundCount - 上次同隊輪次 <= 3）
+    function isRecentTeammate(p1, p2) {
+        let lastRound = lastTeammateRound[getPairKey(p1, p2)];
+        if (!lastRound) return false;
+        return (roundCount - lastRound) <= 3;
+    }
+
+    // 🆕 計算同隊冷卻違規懲罰（當人數太少不得不重複時，優先挑距離最久前同隊的組合）
+    function calcTeammateRecencyPenalty(groups, mode) {
+        if (mode !== "2") return 0;
+        let penalty = 0;
+        groups.forEach(g => {
+            [getPairKey(g[0], g[1]), getPairKey(g[2], g[3])].forEach(key => {
+                let lastRound = lastTeammateRound[key];
+                if (lastRound) {
+                    let gap = roundCount - lastRound;
+                    if (gap <= 3) {
+                        // 剛上一局才同隊(gap=1)給超高懲罰，間隔 2、3 局依序遞減
+                        penalty += (4 - gap) * 1000;
+                    }
+                }
+            });
+        });
+        return penalty;
+    }
+
+    function calcOverlapPenalty(groups) {
+        let penalty = 0;
+        groups.forEach(g => {
+            for (let i = 0; i < g.length; i++) {
+                for (let j = i + 1; j < g.length; j++) {
+                    let count = pairTogetherCount[getPairKey(g[i], g[j])] || 0;
+                    penalty += count * count; 
+                }
+            }
+        });
+        return penalty;
+    }
     
     function tryToPair(list, mode, pg) { 
-        for(let i=0; i<50; i++){ 
+        let bestGroups = null;
+        let minPenalty = Infinity;
+
+        for(let i=0; i<80; i++){ 
             shuffle(list); let gs=[], ok=true; 
             for(let k=0; k<list.length; k+=pg){ 
                 let g = list.slice(k, k+pg); 
@@ -594,13 +640,21 @@
                 
                 if(mode==="2") {
                     if (historyDoubles.has(getPairKey(g[0],g[1])) || historyDoubles.has(getPairKey(g[2],g[3]))) { ok=false; break; } 
+                    if (isRecentTeammate(g[0],g[1]) || isRecentTeammate(g[2],g[3])) { ok=false; break; }
                     if (players.length > 4 && historyCourtGroups.has([...g].sort().join('|'))) { ok=false; break; }
                 }
                 gs.push(g); 
             } 
-            if(ok) return gs; 
+            if(ok) {
+                let p = calcOverlapPenalty(gs);
+                if (p < minPenalty) {
+                    minPenalty = p;
+                    bestGroups = gs;
+                    if (minPenalty === 0) break; 
+                }
+            }
         } 
-        return null; 
+        return bestGroups; 
     }
     
     function updateData(groups, byes, mode) { 
@@ -619,11 +673,22 @@
         }); 
         
         groups.forEach(g => { 
+            for (let i = 0; i < g.length; i++) {
+                for (let j = i + 1; j < g.length; j++) {
+                    let key = getPairKey(g[i], g[j]);
+                    pairTogetherCount[key] = (pairTogetherCount[key] || 0) + 1;
+                }
+            }
+
             if(mode==="1") {
                 historySingles.add(getPairKey(g[0],g[1])); 
             } else { 
-                historyDoubles.add(getPairKey(g[0],g[1])); 
-                historyDoubles.add(getPairKey(g[2],g[3])); 
+                let k1 = getPairKey(g[0],g[1]);
+                let k2 = getPairKey(g[2],g[3]);
+                historyDoubles.add(k1); 
+                historyDoubles.add(k2); 
+                lastTeammateRound[k1] = roundCount; // 🆕 記錄本輪同隊搭檔
+                lastTeammateRound[k2] = roundCount; // 🆕 記錄本輪同隊搭檔
                 historyCourtGroups.add([...g].sort().join('|')); 
             } 
         }); 
@@ -643,6 +708,7 @@
         const numActive = actualMatches * perGroup; 
         const numByes = players.length - numActive;
         let bestResult = null;
+        let bestScore = Infinity; 
 
         const getStats = (p) => {
             let checkP = p.includes('&') ? p.split('&')[0] : p;
@@ -653,7 +719,7 @@
             };
         };
 
-        // 1. 適用於任何人數：動態抓出所有連續上場 >= 2 場的人，連打最久者優先鎖進休息區
+        // 1. 動態抓出連續上場 >= 2 場的人，連打最久者優先鎖進休息區
         let candidatesForBye = [...players]
             .filter(p => getStats(p).consecPlay >= 2)
             .sort((a, b) => {
@@ -663,7 +729,7 @@
             });
         let lockedByes = candidatesForBye.slice(0, numByes);
 
-        // 2. 適用於任何人數：動態抓出所有連續休息 >= 2 場的人，連休最久者優先鎖進上場區
+        // 2. 動態抓出連續休息 >= 2 場的人，連休最久者優先鎖進上場區
         let candidatesForActive = [...players]
             .filter(p => !lockedByes.includes(p) && getStats(p).consecRest >= 2)
             .sort((a, b) => {
@@ -673,7 +739,7 @@
             });
         let lockedActive = candidatesForActive.slice(0, numActive);
 
-        // 3. 剩餘自由球員池，依綜合疲勞分數動態平衡上場與休息
+        // 3. 剩餘自由球員池
         let freePool = players.filter(p => !lockedByes.includes(p) && !lockedActive.includes(p));
         let neededByes = numByes - lockedByes.length;
         let neededActive = numActive - lockedActive.length;
@@ -683,9 +749,9 @@
             return (s.consecPlay * 10) + (s.games * 3) - (s.consecRest * 8);
         };
 
-        // 第一階段：優先配對「未當過隊友 + 未同場四人組」
-        for (let i = 0; i < 600; i++) {
-            let noise = (i < 200) ? 1.5 : (i < 400 ? 3.5 : 6.0);
+        // 第一階段：死守「3 輪內不重複同隊」+「未當過隊友」+「打破小圈圈」
+        for (let i = 0; i < 400; i++) {
+            let noise = (i < 150) ? 2.0 : (i < 300 ? 4.5 : 7.0);
             let shuffledFree = [...freePool].sort((a, b) => {
                 return (getFatigueScore(b) - getFatigueScore(a)) + (Math.random() * noise * 2 - noise);
             });
@@ -695,15 +761,19 @@
 
             let groups = tryToPair(cActive, algoMode, perGroup);
             if (groups) {
-                bestResult = { groups, byes: cByes };
-                break;
+                let overlapScore = calcOverlapPenalty(groups);
+                if (overlapScore < bestScore) {
+                    bestScore = overlapScore;
+                    bestResult = { groups, byes: cByes };
+                    if (bestScore === 0) break; 
+                }
             }
         }
 
-        // 第二階段：放寬「同場四人組」，但死守「未當過隊友」
+        // 第二階段：放寬「同場四人組」，但依然死守「3 輪內不重複同隊」
         if (!bestResult && algoMode === "2") {
-            for (let i = 0; i < 300; i++) {
-                let noise = (i < 150) ? 2.0 : 5.0;
+            for (let i = 0; i < 200; i++) {
+                let noise = (i < 100) ? 2.5 : 5.5;
                 let shuffledFree = [...freePool].sort((a, b) => {
                     return (getFatigueScore(b) - getFatigueScore(a)) + (Math.random() * noise * 2 - noise);
                 });
@@ -716,31 +786,47 @@
                     let gs = [], ok = true;
                     for (let k = 0; k < cActive.length; k += perGroup) {
                         let g = cActive.slice(k, k + perGroup);
-                        if (historyDoubles.has(getPairKey(g[0], g[1])) || historyDoubles.has(getPairKey(g[2], g[3]))) {
+                        if (isRecentTeammate(g[0], g[1]) || isRecentTeammate(g[2], g[3])) {
                             ok = false; break;
                         }
                         gs.push(g);
                     }
-                    if (ok) { bestResult = { groups: gs, byes: cByes }; break; }
+                    if (ok) {
+                        let overlapScore = calcOverlapPenalty(gs);
+                        if (overlapScore < bestScore) {
+                            bestScore = overlapScore;
+                            bestResult = { groups: gs, byes: cByes };
+                        }
+                    }
                 }
-                if (bestResult) break;
+                if (bestResult && bestScore === 0) break;
             }
         }
 
-        // 第三階段（保底）：嚴格按疲勞分數與場次公平輪替
+        // 第三階段（保底 - 人數太少時啟動）：無法避免重複同隊時，優先挑「間隔最久未同隊 + 同場熟人最少」的組合
         if (!bestResult) {
             let fairFree = [...freePool].sort((a, b) => {
-                return (getFatigueScore(b) - getFatigueScore(a)) + (Math.random() * 0.4 - 0.2);
+                return (getFatigueScore(b) - getFatigueScore(a)) + (Math.random() * 1.5 - 0.75);
             });
             let cByes = [...lockedByes, ...fairFree.slice(0, neededByes)];
             let cActive = [...lockedActive, ...fairFree.slice(neededByes)];
-            shuffle(cActive);
 
-            let forcedGroups = [];
-            for (let i = 0; i < cActive.length; i += perGroup) {
-                forcedGroups.push(cActive.slice(i, i + perGroup));
+            let bestForcedGroups = null;
+            let minForcedPenalty = Infinity;
+            for (let retry = 0; retry < 150; retry++) {
+                shuffle(cActive);
+                let forcedGroups = [];
+                for (let i = 0; i < cActive.length; i += perGroup) {
+                    forcedGroups.push(cActive.slice(i, i + perGroup));
+                }
+                // 優先避免近期同隊，其次避免同場重疊
+                let p = calcTeammateRecencyPenalty(forcedGroups, algoMode) + calcOverlapPenalty(forcedGroups);
+                if (p < minForcedPenalty) {
+                    minForcedPenalty = p;
+                    bestForcedGroups = forcedGroups;
+                }
             }
-            bestResult = { groups: forcedGroups, byes: cByes };
+            bestResult = { groups: bestForcedGroups, byes: cByes };
         }
 
         displayResults(bestResult.groups, bestResult.byes, algoMode);
