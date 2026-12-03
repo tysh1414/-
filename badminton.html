@@ -169,7 +169,6 @@
 
     <div class="section" id="control-section" style="display:none;">
         
-        <!-- 🆕 移至左上角的結束比賽按鈕 -->
         <div style="display:flex; justify-content:flex-start; margin-bottom: 20px;">
             <button onclick="fullResetKeepNames()" style="background:transparent; color:#e74c3c; border:1px solid #e74c3c; padding:6px 12px; border-radius:6px; font-size:0.9em; font-weight:bold; cursor:pointer; width:auto; margin:0;">
                 ❮ 結束比賽 (全部重置)
@@ -319,7 +318,6 @@
         </div>
     </div>
 
-    <!-- 🆕 移至記分板左上角的結算按鈕 -->
     <div class="sb-header">
         <div style="display:flex; align-items:center; gap:10px;">
             <span onclick="closeScoreboard()" style="cursor:pointer; font-weight:bold; padding: 5px 0;">❮ 返回</span>
@@ -583,14 +581,6 @@
     function shuffle(array) { for (let i = array.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [array[i], array[j]] = [array[j], array[i]]; } return array; }
     function getPairKey(p1, p2) { return [p1, p2].sort().join('|'); }
     
-    function calculateScore(p) { 
-        let checkP = p.includes('&') ? p.split('&')[0] : p;
-        let s = (totalGames[checkP]||0)*100 + (consecutiveCounts[checkP]||0)*50; 
-        if((consecutiveCounts[checkP]||0)>=2) s += 5000; 
-        if((consecutiveRestCounts[checkP]||0)>=2) s -= 10000; 
-        return s; 
-    }
-    
     function tryToPair(list, mode, pg) { 
         for(let i=0; i<50; i++){ 
             shuffle(list); let gs=[], ok=true; 
@@ -644,37 +634,97 @@
         const actualMatches = Math.min(maxMatches, numCourts);
         if (actualMatches === 0) { alert("人數不足"); return; }
         roundCount++;
-        const numActive = actualMatches * perGroup; const numByes = players.length - numActive;
+        const numActive = actualMatches * perGroup; 
+        const numByes = players.length - numActive;
         let bestResult = null;
-        
-        for (let i = 0; i < 500; i++) {
-            let noise = 5;
-            if (i > 100) noise = 60;  
-            if (i > 200) noise = 150; 
-            if (i > 300) noise = 500; 
-            
-            let currentPlayers = [...players].sort((a,b) => calculateScore(b) - calculateScore(a) + (Math.random() * noise * 2 - noise));
-            
-            let cByes = currentPlayers.slice(0, numByes); let cActive = currentPlayers.slice(numByes);
+
+        const getStats = (p) => {
+            let checkP = p.includes('&') ? p.split('&')[0] : p;
+            return {
+                games: totalGames[checkP] || 0,
+                consecPlay: consecutiveCounts[checkP] || 0,
+                consecRest: consecutiveRestCounts[checkP] || 0
+            };
+        };
+
+        // 1. 找出「硬性必休」與「硬性必上」名單，杜絕連打 3 場或連休 3 場
+        let sortedByFatigue = [...players].sort((a, b) => {
+            let sa = getStats(a), sb = getStats(b);
+            if (sa.consecRest !== sb.consecRest) return sa.consecRest - sb.consecRest;
+            if (sa.consecPlay !== sb.consecPlay) return sb.consecPlay - sa.consecPlay;
+            return sb.games - sa.games;
+        });
+
+        let lockedByes = sortedByFatigue.filter(p => getStats(p).consecPlay >= 2).slice(0, numByes);
+        let lockedActive = sortedByFatigue.filter(p => !lockedByes.includes(p) && getStats(p).consecRest >= 2).slice(0, numActive);
+
+        let freePool = players.filter(p => !lockedByes.includes(p) && !lockedActive.includes(p));
+        let neededByes = numByes - lockedByes.length;
+        let neededActive = numActive - lockedActive.length;
+
+        // 2. 第一階段：在遵守「場次平均」的前提下，優先尋找「未當過隊友 + 未同場四人組」
+        for (let i = 0; i < 600; i++) {
+            let noise = (i < 150) ? 0.5 : (i < 350 ? 1.5 : 3.0);
+            let shuffledFree = [...freePool].sort((a, b) => {
+                let diff = getStats(b).games - getStats(a).games;
+                return diff + (Math.random() * noise * 2 - noise);
+            });
+
+            let cByes = [...lockedByes, ...shuffledFree.slice(0, neededByes)];
+            let cActive = [...lockedActive, ...shuffledFree.slice(neededByes)];
+
             let groups = tryToPair(cActive, algoMode, perGroup);
-            if (groups) { bestResult = { groups, byes: cByes }; break; }
+            if (groups) {
+                bestResult = { groups, byes: cByes };
+                break;
+            }
         }
-        
+
+        // 3. 第二階段：放寬「同場四人組」，但死守「未當過隊友」與「場次平均」
+        if (!bestResult && algoMode === "2") {
+            for (let i = 0; i < 300; i++) {
+                let noise = (i < 150) ? 0.5 : 2.0;
+                let shuffledFree = [...freePool].sort((a, b) => {
+                    let diff = getStats(b).games - getStats(a).games;
+                    return diff + (Math.random() * noise * 2 - noise);
+                });
+
+                let cByes = [...lockedByes, ...shuffledFree.slice(0, neededByes)];
+                let cActive = [...lockedActive, ...shuffledFree.slice(neededByes)];
+
+                for (let retry = 0; retry < 50; retry++) {
+                    shuffle(cActive);
+                    let gs = [], ok = true;
+                    for (let k = 0; k < cActive.length; k += perGroup) {
+                        let g = cActive.slice(k, k + perGroup);
+                        if (historyDoubles.has(getPairKey(g[0], g[1])) || historyDoubles.has(getPairKey(g[2], g[3]))) {
+                            ok = false; break;
+                        }
+                        gs.push(g);
+                    }
+                    if (ok) { bestResult = { groups: gs, byes: cByes }; break; }
+                }
+                if (bestResult) break;
+            }
+        }
+
+        // 4. 第三階段（最終保底）：所有隊友組合都輪完後，嚴格按「總場次最少」排上場
         if (!bestResult) {
-            let shuffled = shuffle([...players]);
-            let mustPlay = shuffled.filter(p => {
-                let checkP = p.includes('&') ? p.split('&')[0] : p;
-                return (consecutiveRestCounts[checkP]||0)>=2;
+            let fairFree = [...freePool].sort((a, b) => {
+                let diff = getStats(b).games - getStats(a).games;
+                return diff + (Math.random() * 0.4 - 0.2);
             });
-            let others = shuffled.filter(p => {
-                let checkP = p.includes('&') ? p.split('&')[0] : p;
-                return (consecutiveRestCounts[checkP]||0)<2;
-            });
-            let forced = [...others, ...mustPlay].slice(numByes);
+            let cByes = [...lockedByes, ...fairFree.slice(0, neededByes)];
+            let cActive = [...lockedActive, ...fairFree.slice(neededByes)];
+            shuffle(cActive);
+
             let forcedGroups = [];
-            for(let i=0; i<forced.length; i+=perGroup) forcedGroups.push(forced.slice(i, i+perGroup));
-            bestResult = { groups: forcedGroups, byes: players.filter(p => !forced.includes(p)) };
+            for (let i = 0; i < cActive.length; i += perGroup) {
+                forcedGroups.push(cActive.slice(i, i + perGroup));
+            }
+            bestResult = { groups: forcedGroups, byes: cByes };
         }
+
         displayResults(bestResult.groups, bestResult.byes, algoMode);
         updateData(bestResult.groups, bestResult.byes, algoMode);
     }
