@@ -716,25 +716,23 @@
             };
         };
 
-        // 🆕 防同步鎖死上限：當人數剛好是上場人數的倍數（如 8 人 1 場 4 上 4 休），如果把連休 2 場的 4 個人全鎖定上場，會導致永遠同一批 4 人輪流。
-        // 因此強制保留至少一半名額給自由混編，打破 4 人 4 人小圈圈！
+        // 🆕 隨機打散比例（可以是 1 上 3 休、2 上 2 休、3 上 1 休，完全隨機不固定）：
+        // 只有連打 >= 3 場或連休 >= 3 場的人必鎖；剛好 2 場的人隨機保留 1 ~ (名額-1) 位，其餘全部丟回自由池隨機混編！
         let isExactMultiple = (players.length > numActive && players.length % numActive === 0);
-        let maxLockBye = isExactMultiple ? Math.max(1, Math.floor(numByes / 2)) : numByes;
-        let maxLockActive = isExactMultiple ? Math.max(1, Math.floor(numActive / 2)) : numActive;
+        let randomLockBye = isExactMultiple ? (1 + Math.floor(Math.random() * Math.max(1, numByes - 1))) : numByes;
+        let randomLockActive = isExactMultiple ? (1 + Math.floor(Math.random() * Math.max(1, numActive - 1))) : numActive;
 
-        // 1. 動態抓出連續上場 >= 2 場的人（超過 3 場必鎖，2 場則受限於防同步上限）
+        // 1. 動態抓出連續上場 >= 2 場的人
         let mustBye = [...players].filter(p => getStats(p).consecPlay >= 3);
-        let softBye = [...players]
-            .filter(p => getStats(p).consecPlay === 2)
-            .sort((a, b) => (getStats(b).games - getStats(a).games) + (Math.random() - 0.5));
-        let lockedByes = [...mustBye, ...softBye].slice(0, Math.max(mustBye.length, maxLockBye)).slice(0, numByes);
+        let softBye = shuffle([...players].filter(p => getStats(p).consecPlay === 2))
+            .sort((a, b) => getStats(b).games - getStats(a).games);
+        let lockedByes = [...mustBye, ...softBye].slice(0, Math.max(mustBye.length, randomLockBye)).slice(0, numByes);
 
-        // 2. 動態抓出連續休息 >= 2 場的人（超過 3 場必鎖，2 場則受限於防同步上限）
+        // 2. 動態抓出連續休息 >= 2 場的人
         let mustActive = [...players].filter(p => !lockedByes.includes(p) && getStats(p).consecRest >= 3);
-        let softActive = [...players]
-            .filter(p => !lockedByes.includes(p) && getStats(p).consecRest === 2)
-            .sort((a, b) => (getStats(a).games - getStats(b).games) + (Math.random() - 0.5));
-        let lockedActive = [...mustActive, ...softActive].slice(0, Math.max(mustActive.length, maxLockActive)).slice(0, numActive);
+        let softActive = shuffle([...players].filter(p => !lockedByes.includes(p) && getStats(p).consecRest === 2))
+            .sort((a, b) => getStats(a).games - getStats(b).games);
+        let lockedActive = [...mustActive, ...softActive].slice(0, Math.max(mustActive.length, randomLockActive)).slice(0, numActive);
 
         // 3. 剩餘自由球員池
         let freePool = players.filter(p => !lockedByes.includes(p) && !lockedActive.includes(p));
@@ -743,28 +741,26 @@
 
         const getFatigueScore = (p) => {
             let s = getStats(p);
-            // 降低單純連休/連打 1 場的權重差距，讓同場交叉（打破小圈圈）能順利交換人選
             return (s.consecPlay * 6) + (s.games * 4) - (s.consecRest * 5);
         };
 
-        // 計算整輪總代價（同場熟人懲罰 + 場次不均懲罰）
         const evalCandidateCost = (groups, byes) => {
             let overlap = calcOverlapPenalty(groups);
             let gameSpread = 0;
             byes.forEach(p => {
                 let s = getStats(p);
-                if (s.consecRest >= 2) gameSpread += 15; // 盡量不讓人連休 3 場，但允許為打破小圈圈微調
+                if (s.consecRest >= 2) gameSpread += 15; 
             });
             groups.flat().forEach(p => {
                 let s = getStats(p);
-                if (s.consecPlay >= 2) gameSpread += 15; // 盡量不讓人連打 3 場
+                if (s.consecPlay >= 2) gameSpread += 15; 
             });
             return overlap + gameSpread;
         };
 
-        // 第一階段：死守「3 輪內不重複同隊」+「未當過隊友」+「最大化跨組交叉」
+        // 第一階段：死守「3 輪內不重複同隊」+「未當過隊友」+「隨機跨組交叉」
         for (let i = 0; i < 450; i++) {
-            let noise = (i < 150) ? 4.0 : (i < 300 ? 8.0 : 14.0);
+            let noise = (i < 150) ? 5.0 : (i < 300 ? 10.0 : 16.0);
             let shuffledFree = [...freePool].sort((a, b) => {
                 return (getFatigueScore(b) - getFatigueScore(a)) + (Math.random() * noise * 2 - noise);
             });
@@ -786,7 +782,7 @@
         // 第二階段：放寬「同場四人組」，但依然死守「3 輪內不重複同隊」並挑選最交叉組合
         if (!bestResult && algoMode === "2") {
             for (let i = 0; i < 250; i++) {
-                let noise = (i < 120) ? 5.0 : 12.0;
+                let noise = (i < 120) ? 6.0 : 14.0;
                 let shuffledFree = [...freePool].sort((a, b) => {
                     return (getFatigueScore(b) - getFatigueScore(a)) + (Math.random() * noise * 2 - noise);
                 });
@@ -824,7 +820,7 @@
 
             for (let retry = 0; retry < 200; retry++) {
                 let fairFree = [...freePool].sort((a, b) => {
-                    return (getFatigueScore(b) - getFatigueScore(a)) + (Math.random() * 8 - 4);
+                    return (getFatigueScore(b) - getFatigueScore(a)) + (Math.random() * 10 - 5);
                 });
                 let cByes = [...lockedByes, ...fairFree.slice(0, neededByes)];
                 let cActive = [...lockedActive, ...fairFree.slice(neededByes)];
